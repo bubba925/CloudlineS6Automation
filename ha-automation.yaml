@@ -1,0 +1,191 @@
+# Home Assistant automations for the CLOUDLINE S6 ESPHome controller.
+# Copy each automation into HA (Settings, Automations, Create, Edit in
+# YAML) or into your automations.yaml. Four automations: temperature
+# control, hot alert, offline alert, hot while guest capped.
+#
+# REPLACE THESE ENTITY NAMES with yours before enabling:
+#   fan.server_room_exhaust          your ESPHome fan entity
+#   sensor.server_room_temperature   room temp sensor, degrees F
+#   binary_sensor.server_room_door   door sensor, on = open (optional,
+#                                    delete door triggers/logic if none)
+#   media_player.apple_tv            theater player for noise cap (optional)
+#   input_boolean.guest_mode         guest mode helper (optional)
+#   notify.notify                    your notification service
+#
+# Behavior: wide temperature bands, 10-minute checks, 2F hysteresis so
+# the fan does not hunt. Goal is room under 80F, not a hard limit.
+# Bands: under 75F = 30%, 75-78 = 40%, 78-80.5 = 50%, 80.5-82.5 = 60%,
+# 82.5-85 = 75%, 85-88 = 90%, over 88 = 100%. Percent is PWM duty.
+# Stock speed 10 is about 79% duty, stock half speed about 40%, so
+# 100% here is beyond stock max, same as a disconnected controller.
+# Tuning note: bands are still being tuned on the reference build,
+# with a goal of normal door-shut operation topping out around
+# 40-50%. Treat the table above as a starting point.
+#
+# Hysteresis: warming up steps up as soon as a threshold is crossed.
+# Cooling down uses thresholds shifted 2F lower, so at 50% the fan
+# holds until the room falls under 76F even though 50% was entered
+# at 78F. A room hovering at 77F causes zero speed changes.
+#
+# Noise cap: while the Apple TV is playing/on/idle the fan is capped
+# at 25%. Paused, the cap rises +5% per 10 minutes paused up to 50%,
+# and the ESP32 slew (5%/min) smooths both directions. Safety
+# override at 86F lifts the cap and normal bands run.
+#
+# Guest cap: guest mode caps the fan at 30% with NO temperature
+# override, for an adjacent guest room. A separate alert fires if
+# the room passes 85F while guest capped.
+#
+# Door: door open idles the fan at 20% unless the room reaches 86F.
+# Missing or unavailable door entity counts as closed, so a dead
+# sensor cannot strand the fan low. If the temperature sensor or fan
+# is unavailable, the automation does nothing and the fan holds its
+# last speed.
+
+alias: Server room exhaust temperature control
+description: Stepped fan speed, 10-minute checks, 2F hysteresis
+mode: single
+trigger:
+  - platform: time_pattern
+    minutes: "/10"
+  - platform: homeassistant
+    event: start
+  - platform: state
+    entity_id: binary_sensor.server_room_door
+    for: "00:05:00"
+  - platform: state
+    entity_id: media_player.apple_tv
+    for: "00:00:30"
+  - platform: state
+    entity_id: input_boolean.guest_mode
+  # Controller rebooted and came back at its 30% floor: re-apply
+  # bands/caps promptly instead of waiting for the next 10-minute
+  # check (30% would break the 25% movie cap in the meantime).
+  - platform: state
+    entity_id: fan.server_room_exhaust
+    from:
+      - unavailable
+      - unknown
+    for: "00:01:00"
+condition:
+  - condition: numeric_state
+    entity_id: sensor.server_room_temperature
+    above: 40
+    below: 120
+  - condition: template
+    value_template: >
+      {{ states('fan.server_room_exhaust') not in
+         ['unavailable', 'unknown'] }}
+action:
+  - variables:
+      temp: "{{ states('sensor.server_room_temperature') | float }}"
+      current: >-
+        {{ state_attr('fan.server_room_exhaust', 'percentage')
+           | int(0) }}
+      door_open: "{{ is_state('binary_sensor.server_room_door', 'on') }}"
+      atv_cap_pct: >
+        {% set st = states('media_player.apple_tv') %}
+        {% if (temp | float) >= 86 %}100
+        {% elif st in ['on', 'playing', 'idle'] %}25
+        {% elif st == 'paused' %}
+          {% set mins = (now() - states.media_player.apple_tv
+             .last_changed).total_seconds() / 60 %}
+          {{ [25 + 5 * (mins // 10), 50] | min | int }}
+        {% else %}100{% endif %}
+      guest_cap: "{{ is_state('input_boolean.guest_mode', 'on') }}"
+      target: >
+        {% if (door_open | bool) and (temp | float) < 86 %}20
+        {% else %}
+        {% set t = temp | float %}
+        {% set c = current | int %}
+        {% macro band(x) %}
+          {%- if x < 75 %}30
+          {%- elif x < 78 %}40
+          {%- elif x < 80.5 %}50
+          {%- elif x < 82.5 %}60
+          {%- elif x < 85 %}75
+          {%- elif x < 88 %}90
+          {%- else %}100{% endif -%}
+        {% endmacro %}
+        {% set up = band(t) | int %}
+        {% set down = band(t + 2) | int %}
+        {%- set banded = up if up >= c else [c, down] | min -%}
+        {%- set banded = [banded, atv_cap_pct | int] | min -%}
+        {%- if guest_cap | bool %}{% set banded = [banded, 30] | min %}{% endif -%}
+        {{ banded }}
+        {% endif %}
+  # Only touch the fan when the target actually differs.
+  - if:
+      - condition: template
+        value_template: "{{ (target | int) != (current | int) }}"
+    then:
+      - service: fan.set_percentage
+        target:
+          entity_id: fan.server_room_exhaust
+        data:
+          percentage: "{{ target | int }}"
+
+---
+# Hot-room alert. numeric_state with "for" fires once when the room
+# crosses 87F and stays there 30 minutes, not every check, and it
+# re-arms only after the room drops back below 87F.
+alias: Server room hot alert
+mode: single
+trigger:
+  - platform: numeric_state
+    entity_id: sensor.server_room_temperature
+    above: 87
+    for: "00:30:00"
+action:
+  - service: notify.notify
+    data:
+      title: Server room hot
+      message: >
+        Server room has been over 87F for 30 minutes
+        (now {{ states('sensor.server_room_temperature') }}F),
+        exhaust fan should be at 90-100%. Check the room if
+        this persists.
+
+---
+# Separate alert: fan controller offline for 30 minutes.
+# Speed holds at last setting by design; this is just visibility.
+alias: Server room exhaust offline alert
+mode: single
+trigger:
+  - platform: state
+    entity_id: fan.server_room_exhaust
+    to: unavailable
+    for: "00:30:00"
+action:
+  - service: notify.notify
+    data:
+      title: Exhaust controller offline
+      message: >
+        Server Room Exhaust has been unavailable 30 minutes.
+        Fan is holding its last speed.
+
+---
+# Guest-cap heat alert: no override by design, just visibility.
+# Fires once after 30 minutes over 85F while guest mode caps the
+# fan, re-arms when the room cools or guest mode turns off.
+alias: Server room hot while guest capped
+mode: single
+trigger:
+  - platform: numeric_state
+    entity_id: sensor.server_room_temperature
+    above: 85
+    for: "00:30:00"
+condition:
+  - condition: state
+    entity_id: input_boolean.guest_mode
+    state: "on"
+action:
+  - service: notify.notify
+    data:
+      title: Server room hot, guest cap active
+      message: >
+        Server room has been over 85F for 30 minutes
+        (now {{ states('sensor.server_room_temperature') }}F)
+        with guest mode capping the exhaust at 30%.
+        No override by design. Open the door or lift
+        guest mode if you want more cooling.

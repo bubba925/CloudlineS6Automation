@@ -1,0 +1,176 @@
+# AC Infinity CLOUDLINE S6 ESPHome controller.
+# Replaces the wired 10-speed UIS controller. Local only, no cloud.
+#
+# UIS is USB-C shaped but NOT USB. VBUS is +10V (metered 10.0V on the
+# reference build), PWM is pulled up to 10V inside the fan and the
+# controller only pulls it down to GND. Never plug a UIS cable into a
+# real USB port, and never plug an ESP32 dev board straight into UIS.
+# Meter your own fan first, D+/D- assignment conflicts between sources.
+# See README.md, Metering section.
+#
+# Level-shifter wiring: GPIO27 -> BSS138 LV1, HV1 -> fan PWM pin,
+# HV = 10V, LV = 3.3V. Fan 100% -> GPIO high -> MOSFET off -> PWM
+# line high (10V) -> full speed. Fan off -> GPIO low -> MOSFET on ->
+# PWM line low (GND) -> stopped. So the LEDC pin is NOT inverted.
+# Dead or resetting ESP32: GPIO floats, LV pull-up holds LV1 high,
+# MOSFET off, PWM rises to 10V, fan full blast. Loud beats hot.
+#
+# Secrets: define wifi_ssid and wifi_password in ESPHome secrets.yaml.
+# API encryption, OTA password, and fallback AP password are optional
+# and not included here. Add them if you want them.
+
+substitutions:
+  device_name: cloudline-s6
+  friendly_name: Server Room Exhaust
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  on_boot:
+    priority: -100  # after everything else is up
+    then:
+      # Reboot lands at a low speed, not the previous speed.
+      # HA automation raises it if the room is warm.
+      # Note the brief full-blast during boot itself is hardware
+      # fail-safe (GPIO floating) and cannot be configured away.
+      # Seed actual_speed at 30 too, otherwise the slow ramp would
+      # creep up from 0 and take about 6 minutes to reach 30,
+      # passing through the stall zone on the way.
+      - lambda: |-
+          id(target_speed) = 30.0f;
+          id(actual_speed) = 30.0f;
+          id(fan_pwm_actual).set_level(0.30f);
+      - fan.turn_on:
+          id: exhaust_fan
+          speed: 30
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  reboot_timeout: 0s  # HA down = hold last speed, never reboot-loop
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s  # Wi-Fi down = hold last speed
+  ap:
+    ssid: "${friendly_name} Fallback"
+
+captive_portal:
+
+globals:
+  # Slow ramp: HA/button set a target speed, the actual PWM slews
+  # toward it at 5% per minute so changes are barely perceptible.
+  # The fan entity percentage shows the target; actual lags behind.
+  - id: target_speed
+    type: float
+    initial_value: "0"
+  - id: actual_speed
+    type: float
+    initial_value: "0"
+
+output:
+  - platform: ledc
+    id: fan_pwm_actual
+    pin:
+      number: GPIO27   # -> BSS138 level-shifter LV1, HV1 -> fan PWM
+      inverted: false  # level shifter follows GPIO logic, see header
+    frequency: 5000 Hz  # about 5 kHz, per both credited sources in README
+
+  # The fan entity writes here; this only records the target.
+  - platform: template
+    id: fan_pwm
+    type: float
+    write_action:
+      - lambda: |-
+          id(target_speed) = state * 100.0f;
+
+interval:
+  # 1% every 12s = 5% per minute slew, both directions.
+  - interval: 12s
+    then:
+      - lambda: |-
+          float t = id(target_speed);
+          float a = id(actual_speed);
+          if (a < t) a = min(a + 1.0f, t);
+          else if (a > t) a = max(a - 1.0f, t);
+          id(actual_speed) = a;
+          id(fan_pwm_actual).set_level(a / 100.0f);
+
+fan:
+  - platform: speed
+    id: exhaust_fan
+    name: ${friendly_name}
+    output: fan_pwm
+    speed_count: 100    # 1% steps; use 10 to match the stock controller
+    restore_mode: ALWAYS_OFF  # on_boot above sets the low start speed
+
+sensor:
+  # FG tach: open-collector, 2 pulses/rev. Route through the second
+  # BSS138 channel: fan tach -> HV2, LV2 -> GPIO34, HV = 10V, LV = 3.3V.
+  # GPIO34 then only ever sees 3.3V, whatever the tach high level is.
+  - platform: pulse_counter
+    id: fan_tach
+    name: ${friendly_name} RPM
+    pin: GPIO34
+    unit_of_measurement: RPM
+    accuracy_decimals: 0
+    update_interval: 5s
+    filters:
+      - multiply: 0.5   # pulses/min -> rev/min at 2 pulses/rev
+      # Note: indicated RPM saturates around 4998 at 100% duty on
+      # the reference build. Cosmetic only, stall detection works.
+
+binary_sensor:
+  # Stall: commanded on but no rotation. 180s delay covers the
+  # slow ramp from standstill (fan may not start until ~15% duty).
+  - platform: template
+    id: fan_stalled
+    name: ${friendly_name} Stalled
+    device_class: problem
+    lambda: |-
+      return id(exhaust_fan).state && id(fan_tach).state < 50;
+    filters:
+      - delayed_on: 180s
+
+  # Physical button, mimics the stock controller:
+  # short press steps +10% (wrapping past 100% to off), long press off.
+  - platform: gpio
+    id: speed_button
+    pin:
+      number: GPIO32
+      mode:
+        input: true
+        pulldown: true  # button module has built-in pull-down, active HIGH
+      inverted: false
+    on_click:
+      - min_length: 50ms
+        max_length: 500ms
+        then:
+          - lambda: |-
+              if (!id(exhaust_fan).state) {
+                auto call = id(exhaust_fan).turn_on();
+                call.set_speed(10);
+                call.perform();
+              } else {
+                int next = ((id(exhaust_fan).speed / 10) + 1) * 10;
+                if (next > 100) {
+                  id(exhaust_fan).turn_off().perform();
+                } else {
+                  auto call = id(exhaust_fan).turn_on();
+                  call.set_speed(next);
+                  call.perform();
+                }
+              }
+      - min_length: 800ms
+        max_length: 3000ms
+        then:
+          - fan.turn_off: exhaust_fan
